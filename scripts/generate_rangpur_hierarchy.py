@@ -3,7 +3,7 @@ Generate Rangpur Division District -> Upazila -> Union Hierarchy
 Source: dataset/data/rangpur_536_unions.csv
 Outputs:
 1. backend/data/rangpur_hierarchy.json
-2. frontend/js/rangpur_hierarchy.js (window.RangpurHierarchy)
+(The frontend reads it through GET /api/hierarchy.)
 """
 
 import json
@@ -253,20 +253,7 @@ def main():
         json.dump(hierarchy, f, ensure_ascii=False, indent=2)
     print(f"✓ Saved {out_json}")
 
-    # 2. Save to frontend/js/rangpur_hierarchy.js & js/rangpur_hierarchy.js
-    js_content = f"// Rangpur Division 8-District, 56-Upazila, 536-Union Master Hierarchy with Live Telemetry\nwindow.RangpurHierarchy = {json.dumps(hierarchy, ensure_ascii=False, indent=2)};\n"
-    
-    frontend_js = BASE_DIR / "frontend" / "js" / "rangpur_hierarchy.js"
-    frontend_js.parent.mkdir(parents=True, exist_ok=True)
-    with open(frontend_js, "w", encoding="utf-8") as f:
-        f.write(js_content)
-    print(f"✓ Saved {frontend_js}")
-
-    root_js = BASE_DIR / "js" / "rangpur_hierarchy.js"
-    root_js.parent.mkdir(parents=True, exist_ok=True)
-    with open(root_js, "w", encoding="utf-8") as f:
-        f.write(js_content)
-    print(f"✓ Saved {root_js}")
+    # The frontend loads the hierarchy from /api/hierarchy, so no JS copy is generated any more.
 
 if __name__ == "__main__":
     main()
