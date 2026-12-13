@@ -1,0 +1,15 @@
+{
+  "name": "কৃষি বন্ধু AI — Krishi Bondhu AI",
+  "short_name": "কৃষি বন্ধু",
+  "description": "নাসার স্যাটেলাইট তথ্যভিত্তিক ফসলের পরামর্শ — রংপুর বিভাগ",
+  "start_url": "./#/",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f4ec",
+  "theme_color": "#145a30",
+  "lang": "bn",
+  "icons": [
+    { "src": "assets/icons/logo.png", "sizes": "256x256", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icons/logo.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

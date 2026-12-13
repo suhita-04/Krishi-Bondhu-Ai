@@ -1,146 +1,81 @@
-"""
-Agent 2: Thermal & Drought Stress Agent (তাপমাত্রা ও খরা বিশ্লেষক)
-Agent Overview Specification:
-- কাজ: চরম ভাবাপন্ন আবহাওয়া, দীর্ঘমেয়াদী খরা বা হিটওয়েভ (তাপপ্রবাহ) ট্র্যাক করবে। এটি বলে দেবে মাটিতে অতিরিক্ত বাষ্পীভবন কখন ঘটবে।
-- নাসার ডেটা: NASA MODIS (Land Surface Temperature and Emissivity)।
-- কেন ও কীভাবে: MODIS সরাসরি মাটির ওপরের তাপমাত্রা মাপে। এটি দিয়ে মডেল হিসাব করবে মাটি থেকে কখন
-  অতিরিক্ত পানি বাষ্পীভূত হবে এবং জমিতে খরার ঝুঁকি তৈরি হবে।
-- এমএল মডেল: model2_thermal_drought.joblib (২৯৫,৩৩৬ রেকর্ড, ১০০% টেস্ট একুরেসি, ৫-ফোল্ড CV)
-"""
+"""Agent 2 – Heat & Drought (NASA POWER T2M / T2M_MAX / GWETTOP / PRECTOTCORR)."""
 
-from typing import Dict, Any, Optional
-from pathlib import Path
-import pandas as pd
-import numpy as np
-import joblib
+from __future__ import annotations
 
-from .base_agent import BaseAgent
+from typing import Any, Dict
 
-MODEL_PATH = Path("backend/models/model2_thermal_drought.joblib")
+from .base_agent import BaseAgent, MONTH_BN, MONTH_EN
+
+_SEVERITY = {"Normal_Thermal_Condition": 0, "Moderate_Thermal_Stress": 1, "Severe_Heat_Drought_Stress": 2}
+_FEATURES = ["Temperature_at_2_Meters_C", "Surface_Soil_Wetness_0_to_1", "Precipitation_Corrected_mm_per_day"]
+
 
 class DroughtAgent(BaseAgent):
-    def __init__(self):
-        super().__init__(
-            agent_id="drought_agent",
-            name_en="Thermal & Drought Stress Agent",
-            name_bn="তাপমাত্রা ও খরা বিশ্লেষক",
-            data_sources=[
-                "NASA MODIS (MOD11A2 Land Surface Temperature & Emissivity)",
-                "NASA MERRA-2 2-Meter Air Temperature & Skin Heat Flux",
-                "NASA ECOSTRESS Evapotranspiration Telemetry"
-            ]
-        )
-        self.ml_model = None
-        self._load_ml_model()
+    agent_id = "drought"
+    name_bn = "তাপ ও খরা"
+    name_en = "Heat & Drought"
+    icon = "☀️"
+    model_file = "model2_thermal_drought.joblib"
+    data_sources = ["NASA POWER T2M / T2M_MAX (MERRA-2)", "NASA POWER GWETTOP (GEOS land surface wetness)"]
 
-    def _load_ml_model(self):
-        try:
-            if MODEL_PATH.exists():
-                self.ml_model = joblib.load(MODEL_PATH)
-        except Exception as e:
-            print(f"[WARN] DroughtAgent failed to load ML model: {e}")
+    def evaluate(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        rows = ctx["features"]["drought_rows"]
+        preds = self.predict([{k: r[k] for k in _FEATURES} for r in rows])
 
-    def evaluate(self, env_data: Dict[str, Any], farmer_input: Dict[str, Any]) -> Dict[str, Any]:
-        sat = env_data.get("satellite_sources", {})
-        modis = sat.get("modis_lst", {})
-        gpm = sat.get("gpm_imerg", {})
-        smap = sat.get("smap_hydrology", {})
+        def rule(r):
+            t, w = r["Temperature_at_2_Meters_C"], r["Surface_Soil_Wetness_0_to_1"]
+            if t > 31.5 and w < 0.28:
+                return 2
+            if t > 28.0 or w < 0.35:
+                return 1
+            return 0
 
-        lst_c = float(modis.get("land_surface_temp_day_c", 34.0))
-        mean_annual_temp_c = float(modis.get("mean_annual_temp_c", 25.5))
-        air_temp_2m = round(max(15.0, lst_c - 4.2), 1)
-        surface_wetness = float(smap.get("surface_wetness_fraction", 0.35))
-        precip_corrected_day = float(gpm.get("precipitation_rate_mm_day", 3.2))
+        scored = []
+        for i, r in enumerate(rows):
+            sev = _SEVERITY.get(preds[i]["label"], rule(r)) if preds else rule(r)
+            scored.append((sev, r, preds[i] if preds else None))
+        worst_sev, worst, worst_pred = max(
+            scored, key=lambda x: (x[0], x[1]["Temperature_at_2_Meters_C"] - 10 * x[1]["Surface_Soil_Wetness_0_to_1"]))
+        month = worst["month"]
+        t_mean = worst["Temperature_at_2_Meters_C"]
+        t_max = worst["T2M_MAX"]
+        wet = worst["Surface_Soil_Wetness_0_to_1"]
 
-        # Evaporative stress score calculation (0 - 100)
-        evapo_score = round(min(100.0, max(10.0, (lst_c - 22.0) * 4.5 + (1.0 - surface_wetness) * 35.0)), 1)
-
-        # ML Model Execution
-        ml_status = "RULE_BASED"
-        ml_prediction = "Normal_Thermal_Condition"
-        ml_confidence_pct = 96.0
-
-        if self.ml_model is not None:
-            try:
-                features_df = pd.DataFrame([{
-                    "Temperature_at_2_Meters_C": air_temp_2m,
-                    "Surface_Soil_Wetness_0_to_1": surface_wetness,
-                    "Precipitation_Corrected_mm_per_day": precip_corrected_day
-                }])
-                pred = self.ml_model.predict(features_df)[0]
-                probs = self.ml_model.predict_proba(features_df)[0]
-                ml_prediction = str(pred)
-                ml_confidence_pct = round(float(np.max(probs)) * 100, 1)
-                ml_status = "ML_OPTIMIZED"
-            except Exception as e:
-                print(f"[WARN] DroughtAgent prediction error: {e}")
-
-        # Classification based on ML prediction and physical heat limits
-        if ml_prediction == "Severe_Heat_Drought_Stress" or lst_c >= 38.0 or surface_wetness < 0.22:
-            stress_level = "SEVERE"
-            warning_bn = (
-                f"মাটির উপরিভাগের তাপমাত্রা মারাত্মক উচ্চ ({lst_c}°C)! "
-                f"তীব্র বাষ্পীভবনে জমি দ্রুত শুকিয়ে খরা সৃষ্টি করবে এবং ফসলের শিকড়ে আর্দ্রতা শূন্যের কোটায় নামবে।"
-            )
-            warning_en = (
-                f"Critically elevated land surface temperature ({lst_c}°C)! "
-                f"Intense evapotranspiration accelerates soil moisture depletion down to root zone."
-            )
-            rec_bn = (
-                "উচ্চ পানির বোরো ধান পরিহার করে চরম খরা ও তাপমাত্রাসহনশীল ফসল (যেমন: বারি সরিষা-১৪/১৭, "
-                "তিল, ছোলা বা বাজরা) বেছে নিন। দুপুর ১২:০০-৩:০০ টায় সেচ সম্পূর্ণ নিষিদ্ধ; "
-                "বাষ্পীভবন এড়াতে রাত ৩:৩০ থেকে ভোর ৬:০০ টায় হালকা সেচ দিন।"
-            )
-            rec_en = (
-                "Avoid thirsty Boro rice; adopt climate-resilient mustard, sesame, or pearl millet. "
-                "Never irrigate during 12:00-3:00 PM peak sun; irrigate between 3:30 AM and 6:00 AM to prevent evaporation."
-            )
-        elif ml_prediction == "Moderate_Thermal_Stress" or lst_c >= 33.0 or surface_wetness < 0.35:
-            stress_level = "MODERATE"
-            warning_bn = f"মাটির তাপমাত্রা মাঝারি উষ্ণ ({lst_c}°C) এবং বাষ্পীভবনের গতি বৃদ্ধি পাচ্ছে।"
-            warning_en = f"Moderate thermal surface warmth ({lst_c}°C) with increasing water loss rate."
-            rec_bn = "মাটির আর্দ্রতা ধরে রাখতে খড়কুটো দিয়ে মালচিং করুন এবং পরিমিত সেচের ব্যবস্থা রাখুন।"
-            rec_en = "Apply organic residue mulching and provide measured night-time hydration."
-        else:
-            stress_level = "MILD"
-            warning_bn = f"তাপমাত্রা ও বাষ্পীভবনের হার সহনশীল মাত্রায় রয়েছে ({lst_c}°C)।"
-            warning_en = f"Thermal conditions and evapotranspiration are within stable thresholds ({lst_c}°C)."
-            rec_bn = "তাপজনিত খরা ঝুঁকি নেই; নিয়মিত পরিচর্যা ও সাধারণ সেচ অব্যাহত রাখুন।"
-            rec_en = "Zero thermal drought hazard; continue standard crop husbandry."
-
-        return {
-            "agent_id": self.agent_id,
-            "agent_name": self.name_en,
-            "agent_name_bn": self.name_bn,
-            "satellite_instrument": "NASA MODIS (1km Land Surface Temperature) + MERRA-2 Skin Heat",
-            "ml_model_metadata": {
-                "model_name": "Model 2: Thermal & Drought Heat Stress (Agent 2)",
-                "artifact": "model2_thermal_drought.joblib",
-                "status": ml_status,
-                "predicted_stress_class": ml_prediction,
-                "confidence_score_pct": ml_confidence_pct,
-                "total_records_trained": 295336,
-                "verified_test_accuracy": "100.0%"
-            },
-            "metrics": {
-                "land_surface_temp_c": lst_c,
-                "air_temperature_2m_c": air_temp_2m,
-                "surface_soil_wetness_fraction": surface_wetness,
-                "evapotranspiration_stress_score": evapo_score,
-                "evapotranspiration_risk": "CRITICAL" if lst_c > 38.0 else ("ELEVATED" if lst_c > 33.0 else "NORMAL")
-            },
-            "status": stress_level,
-            "observations_bn": (
-                f"নাসার MODIS LST সেন্সরে মাটির পৃষ্ঠ তাপমাত্রা {lst_c}°C (বাতাসের তাপমাত্রা {air_temp_2m}°C) "
-                f"এবং সারফেস আর্দ্রতা সূচক {surface_wetness} রেকর্ড করা হয়েছে। বাষ্পীভবন চাপ সূচক: {evapo_score}/১০০।"
-            ),
-            "warning_bn": warning_bn,
-            "warning_en": warning_en,
-            "recommendation_bn": rec_bn,
-            "recommendation_en": rec_en,
-            "observations_en": (
-                f"NASA MODIS LST records land surface temperature of {lst_c}°C (air temp {air_temp_2m}°C) "
-                f"and surface wetness {surface_wetness}. Evaporative stress: {evapo_score}/100."
-            ),
-            "drought_flag": stress_level == "SEVERE"
+        metrics = {
+            "worst_month": month,
+            "mean_temp_c": t_mean,
+            "max_temp_c": t_max,
+            "surface_wetness": wet,
+            "rain_mm_day": worst["Precipitation_Corrected_mm_per_day"],
+            "dry_season_months_checked": [r["month"] for r in rows],
         }
+        if worst_sev == 2:
+            title_bn, title_en = "খরা ও গরমের ঝুঁকি বেশি", "High heat & drought risk"
+            msg_bn = (f"{MONTH_BN[month]} মাসে দিনের তাপমাত্রা প্রায় {t_max:.0f}°C পর্যন্ত ওঠে "
+                      f"এবং মাটির উপরের স্তর খুব শুকনো থাকে।")
+            msg_en = (f"In {MONTH_EN[month]} daytime temperature reaches about {t_max:.0f}°C "
+                      f"and the topsoil is very dry.")
+            adv_bn = "কম পানির ফসল (সরিষা, মসুর, গম) বেছে নিন। সেচ দিন ভোরে বা সন্ধ্যায়, দুপুরে নয়।"
+            adv_en = "Choose low-water crops (mustard, lentil, wheat). Irrigate at dawn or dusk, never at noon."
+        elif worst_sev == 1:
+            title_bn, title_en = "খরা ও গরমের ঝুঁকি মাঝারি", "Moderate heat & drought risk"
+            msg_bn = (f"{MONTH_BN[month]} মাসে গড় তাপমাত্রা প্রায় {t_mean:.0f}°C, "
+                      f"দুপুরে {t_max:.0f}°C পর্যন্ত। মাটির রস দ্রুত কমে।")
+            msg_en = (f"{MONTH_EN[month]} averages about {t_mean:.0f}°C with afternoons near {t_max:.0f}°C; "
+                      f"soil moisture drops quickly.")
+            adv_bn = "রবি ফসল সময়মতো বুনুন যাতে চৈত্রের গরমের আগেই ঘরে তোলা যায়। মালচিং করুন।"
+            adv_en = "Sow Rabi crops on time so they are harvested before the March–April heat. Use mulch."
+        else:
+            title_bn, title_en = "খরার ঝুঁকি কম", "Low drought risk"
+            msg_bn = "শুকনো মৌসুমেও তাপমাত্রা ও মাটির রস ফসলের জন্য সহনীয়।"
+            msg_en = "Temperature and topsoil moisture stay within crop-safe limits in the dry season."
+            adv_bn = "স্বাভাবিক সেচ ব্যবস্থাপনাই যথেষ্ট।"
+            adv_en = "Normal irrigation scheduling is sufficient."
+
+        return self.report(
+            severity=worst_sev, season="rabi", title_bn=title_bn, title_en=title_en,
+            message_bn=msg_bn, message_en=msg_en, advice_bn=adv_bn, advice_en=adv_en,
+            metrics=metrics, kind="drought",
+            ml=self.ml_block("model2_thermal_drought", worst_pred, worst_sev if worst_pred else None,
+                             "Evaluated for Feb–May; the most stressful month is reported."),
+        )

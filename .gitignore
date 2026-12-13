@@ -1,10 +1,33 @@
+# ---- Secrets: NEVER commit these ----
+!.env.example
+*.pem
+*.key
+
+# ---- Local data created at runtime ----
+backend/data/app.db
+backend/data/app.db-*
+*.db
+*.db-wal
+*.db-shm
+backend/data/nasa_imagery_cache/
+
+# ---- Python ----
 __pycache__/
 *.py[cod]
 *$py.class
-.vscode/
-.idea/
 .venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ---- Editors / OS ----
+.idea/
 *.log
 .DS_Store
 Thumbs.db
 
+# ---- Local tool output ----
+Claude outputs/
+config.bat
+node_modules

@@ -1,156 +1,124 @@
-"""
-Agent 4: Crop Agronomy Agent (ফসলের বৈশিষ্ট্য বিশ্লেষক)
-Agent Overview Specification:
-- কাজ: চ্যালেঞ্জে উল্লেখিত "Crop characteristics" বা ফসলের বৈশিষ্ট্য নিয়ে কাজ করবে।
-  কোন ফসলের কতটুকু পানি লাগে, কোন ফসল মাটির নাইট্রোজেন ধরে রাখে (যেমন: ডাল জাতীয় ফসল),
-  এবং কোন ফসলের শেকড় কত গভীরে যায়—তার হিসেব রাখবে।
-- নাসার/গ্লোবাল ডেটা: NASA Landsat / MODIS (NDVI) ব্যবহার করে ফসলের বর্তমান স্বাস্থ্য দেখা,
-  এবং FAO-এর ক্রপ ডেটাবেস বা স্থানীয় কৃষি সম্প্রসারণ অধিদপ্তরের (DAE) ফসলের জাতের তথ্য।
-- কেন ও কীভাবে: কোন ফসল মাটির স্বাস্থ্য ভালো রাখে (যেমন- ডাল জাতীয় ফসল) তা নির্ধারণ করতে
-  এবং উদ্ভিদের বর্তমান স্বাস্থ্য পর্যবেক্ষণে এই ডেটা কাজে লাগবে।
-- এমএল মডেল: crop_risk_model.joblib (৯৬,৯৭৬ রেকর্ড, ৯২.৯৭% টেস্ট একুরেসি, ৫-ফোল্ড CV ৯২.৮৮%)
-"""
+"""Agent 4 – Crop agronomy: climate-risk of every candidate crop (Random-Forest crop-risk model)."""
+
+from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Dict, Any, List
-import pandas as pd
-import numpy as np
-import joblib
+from typing import Any, Dict
 
+from ..core.config import MODELS_DIR
+from ..data.crop_profiles import PROFILES, zone_key
 from .base_agent import BaseAgent
-from ..data.crop_database import CROPS
 
-MODEL_PATH = Path("backend/models/crop_risk_model.joblib")
-META_PATH = Path("backend/models/model_metadata.json")
+_CLASSES_BN = ["কম ঝুঁকি", "মাঝারি ঝুঁকি", "বেশি ঝুঁকি"]
+_CLASSES_EN = ["Low risk", "Moderate risk", "High risk"]
+
 
 class AgronomyAgent(BaseAgent):
-    def __init__(self):
-        super().__init__(
-            agent_id="agronomy_agent",
-            name_en="Crop Agronomy Agent",
-            name_bn="ফসলের বৈশিষ্ট্য বিশ্লেষক",
-            data_sources=[
-                "NASA Landsat 8/9 OLI 30m Multispectral Reflectance",
-                "NASA MODIS MOD13Q1 Vegetation Health (NDVI 250m)",
-                "FAO Global Agro-Ecological Zones (GAEZ) Crop Water Database",
-                "কৃষি সম্প্রসারণ অধিদপ্তর (DAE) ফসলের জাত ও ক্রপ ক্যালেন্ডার নির্দেশিকা"
-            ]
-        )
-        self.ml_model = None
-        self.ml_meta = None
-        self._load_ml_model()
+    agent_id = "agronomy"
+    name_bn = "ফসলের উপযোগিতা"
+    name_en = "Crop Suitability"
+    icon = "🌱"
+    model_file = "crop_risk_model.joblib"
+    data_sources = ["Crop-risk Random Forest (NASA rain, temperature, root-zone moisture)",
+                    "BARI/BRRI crop requirements"]
 
-    def _load_ml_model(self):
+    def __init__(self) -> None:
+        super().__init__()
         try:
-            if MODEL_PATH.exists():
-                self.ml_model = joblib.load(MODEL_PATH)
-            if META_PATH.exists():
-                with open(META_PATH, "r", encoding="utf-8") as f:
-                    self.ml_meta = json.load(f)
-        except Exception as e:
-            print(f"[WARN] AgronomyAgent failed to load ML model: {e}")
+            meta = json.loads((MODELS_DIR / "model_metadata.json").read_text(encoding="utf-8"))
+            self.encoding = meta.get("crop_encoding", {})
+        except Exception:
+            self.encoding = {}
 
-    def evaluate(self, env_data: Dict[str, Any], farmer_input: Dict[str, Any]) -> Dict[str, Any]:
-        sat = env_data.get("satellite_sources", {})
-        landsat = sat.get("landsat_modis_vegetation", {})
-        gpm = sat.get("gpm_imerg", {})
-        modis = sat.get("modis_lst", {})
-        smap = sat.get("smap_hydrology", {})
+    def evaluate(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        cm = ctx["features"]["crop_model"]
+        farmer = ctx["farmer"]
+        zone = zone_key(ctx["location"]["zone_type"])
 
-        ndvi = float(landsat.get("ndvi_score", 0.45))
-        past_crop = farmer_input.get("past_crop", "boro_rice")
-        monoculture_years = int(farmer_input.get("monoculture_years", 3))
+        ml_ids = [cid for cid, p in PROFILES.items() if p["ml_trained"] and cid in self.encoding]
+        rows = []
+        for cid in ml_ids:
+            years = farmer["monoculture_years"] if cid == farmer["past_crop"] else 1
+            rows.append({
+                "crop_id": self.encoding[cid],
+                "nasa_rainfall_mm": cm["nasa_rainfall_mm"],
+                "nasa_modis_lst_c": cm["nasa_modis_lst_c"],
+                "nasa_smap_root_moisture": cm["season_root_moisture"][PROFILES[cid]["season"]],
+                "monoculture_years": int(min(5, max(1, years))),
+                "groundwater_stress": cm["groundwater_stress"],
+            })
+        probs = None
+        if self.model is not None and rows:
+            try:
+                import pandas as pd
+                frame = pd.DataFrame(rows, columns=list(self.model.feature_names_in_))
+                probs = self.model.predict_proba(frame)
+                classes = [int(c) for c in self.model.classes_]
+            except Exception:
+                probs = None
 
-        rainfall_val = float(gpm.get("annual_precipitation_mm", 1950.0))
-        lst_val = float(modis.get("land_surface_temp_day_c", 34.0))
-        root_moist_val = float(smap.get("root_zone_moisture_m3_m3", 0.22))
-        gw_stress_val = 65.0 if "Critical" in str(smap.get("groundwater_dependency_rating", "")) else 35.0
+        crops: Dict[str, Dict[str, Any]] = {}
+        for cid, prof in PROFILES.items():
+            entry = {"crop_id": cid, "zone_suitability": prof["suit"][zone], "ml_used": False}
+            if probs is not None and cid in ml_ids:
+                p = probs[ml_ids.index(cid)]
+                by_class = {c: float(v) for c, v in zip(classes, p)}
+                risk_class = max(by_class, key=by_class.get)
+                entry.update({
+                    "ml_used": True,
+                    "success_probability": round(by_class.get(0, 0.0), 3),
+                    "risk_class": risk_class,
+                    "risk_bn": _CLASSES_BN[risk_class],
+                    "risk_en": _CLASSES_EN[risk_class],
+                    "confidence_pct": round(max(by_class.values()) * 100, 1),
+                })
+            else:
+                # Not in the model's training set → transparent rule-based estimate.
+                entry.update({
+                    "success_probability": round(0.30 + 0.45 * prof["suit"][zone], 3),
+                    "risk_class": None,
+                    "risk_bn": "নিয়মভিত্তিক অনুমান",
+                    "risk_en": "Rule-based estimate",
+                    "confidence_pct": None,
+                })
+            crops[cid] = entry
 
-        # Predict ML success probabilities for all major candidates
-        ml_predictions = {}
-        candidate_crops = ["mustard", "lentil", "mungbean", "wheat", "maize", "boro_rice", "aman_rice_short", "potato"]
-        
-        if self.ml_model is not None and self.ml_meta is not None:
-            crop_encoding = self.ml_meta.get("crop_encoding", {})
-            class_labels = self.ml_meta.get("classes", ["Low Risk (Success)", "Moderate Risk", "High Failure Risk"])
-            
-            for c_id in candidate_crops:
-                if c_id in crop_encoding:
-                    c_code = crop_encoding[c_id]
-                    feats = pd.DataFrame([{
-                        "crop_id": c_code,
-                        "nasa_rainfall_mm": rainfall_val,
-                        "nasa_modis_lst_c": lst_val,
-                        "nasa_smap_root_moisture": root_moist_val,
-                        "monoculture_years": monoculture_years,
-                        "groundwater_stress": gw_stress_val
-                    }])
-                    pred_class_idx = int(self.ml_model.predict(feats)[0])
-                    pred_probs = self.ml_model.predict_proba(feats)[0]
-                    success_prob_pct = round(float(pred_probs[0]) * 100, 1)
+        rabi = sorted((c for c in crops.values() if PROFILES[c["crop_id"]]["season"] == "rabi"),
+                      key=lambda c: c["success_probability"], reverse=True)
+        best, worst = rabi[0], rabi[-1]
+        past = farmer["past_crop"]
+        past_entry = crops.get(past)
+        severity = 0
+        if past_entry and past_entry["success_probability"] < 0.4:
+            severity = 2
+        elif past_entry and past_entry["success_probability"] < 0.65:
+            severity = 1
 
-                    # Crop agronomic characteristics lookup
-                    crop_info = CROPS.get(c_id, {})
-                    ml_predictions[c_id] = {
-                        "crop_name_bn": crop_info.get("name_bn", c_id),
-                        "crop_name_en": crop_info.get("name_en", c_id),
-                        "ml_risk_class_index": pred_class_idx,
-                        "ml_risk_level": class_labels[min(pred_class_idx, len(class_labels)-1)],
-                        "ml_success_probability_pct": success_prob_pct,
-                        "water_requirement_mm": crop_info.get("water_req_mm", 400),
-                        "root_depth_cm": crop_info.get("root_depth_cm", 40),
-                        "root_type": crop_info.get("root_type", "fibrous"),
-                        "breaks_hardpan": crop_info.get("breaks_hardpan", False),
-                        "nitrogen_fixer": crop_info.get("nitrogen_fixer", False),
-                        "nitrogen_fixed_kg_ha": crop_info.get("nitrogen_fixed_kg_ha", 0),
-                        "fao_suitability": crop_info.get("suitability_notes", "উপযুক্ত")
-                    }
+        bp, wp = PROFILES[best["crop_id"]], PROFILES[worst["crop_id"]]
+        msg_bn = (f"আপনার এলাকার আবহাওয়া ও মাটির রসে রবি মৌসুমে {bp['short_bn']} সবচেয়ে নিরাপদ "
+                  f"(সফলতার সম্ভাবনা প্রায় {best['success_probability'] * 100:.0f}%), "
+                  f"{wp['short_bn']} সবচেয়ে ঝুঁকিপূর্ণ ({worst['success_probability'] * 100:.0f}%)।")
+        msg_en = (f"Given your climate and soil moisture, {bp['short_en'].lower()} is the safest Rabi crop "
+                  f"(~{best['success_probability'] * 100:.0f}% success) and {wp['short_en'].lower()} the riskiest "
+                  f"(~{worst['success_probability'] * 100:.0f}%).")
+        if past_entry:
+            pp = PROFILES[past]
+            msg_bn += f" আপনার আগের ফসল {pp['short_bn']}: {past_entry['success_probability'] * 100:.0f}%।"
+            msg_en += f" Your previous crop ({pp['short_en'].lower()}): {past_entry['success_probability'] * 100:.0f}%."
 
-        # Format agronomy summary
-        boro_ml = ml_predictions.get("boro_rice", {})
-        mustard_ml = ml_predictions.get("mustard", {})
-        mung_ml = ml_predictions.get("mungbean", {})
-
-        obs_bn = (
-            f"নাসার Landsat/MODIS NDVI সূচক {ndvi}। মাটির ১৫ সেমি নিচে হার্ডপ্যান পরীক্ষায় "
-            f"দেখা গেছে বিগত {monoculture_years} বছর একই ফসল করায় মাটির নাইট্রোজেন মারাত্মক কমেছে। "
-            f"৯৬,৯৭৬ তথ্যে প্রশিক্ষিত এআই মডেল অনুযায়ী বোরো ধানের সফলতার সম্ভাবনা মাত্র "
-            f"{boro_ml.get('ml_success_probability_pct', 18)}% (উচ্চ ঝুঁকি)। "
-            f"বিপরীতে বারি সরিষা-১৪/১৭ ({mustard_ml.get('ml_success_probability_pct', 92)}%) "
-            f"এবং বারি মুগ-৬ ({mung_ml.get('ml_success_probability_pct', 90)}%) সর্বোচ্চ সফলতার পূর্বাভাস দিচ্ছে।"
+        return self.report(
+            severity=severity, season="all",
+            title_bn=["আগের ফসলটি এখানে নিরাপদ", "আগের ফসলে কিছুটা ঝুঁকি", "আগের ফসলে ঝুঁকি বেশি"][severity],
+            title_en=["Your previous crop suits this area", "Some risk for your previous crop",
+                      "High risk for your previous crop"][severity],
+            message_bn=msg_bn, message_en=msg_en,
+            advice_bn="নিচের তালিকায় প্রতিটি ফসলের সফলতার সম্ভাবনা দেখুন।",
+            advice_en="See each crop's success probability in the table below.",
+            metrics={"crops": crops, "zone": zone, "inputs": {
+                "annual_rain_mm": cm["nasa_rainfall_mm"], "surface_temp_proxy_c": cm["nasa_modis_lst_c"],
+                "season_root_moisture_m3m3": cm["season_root_moisture"], "groundwater_stress": cm["groundwater_stress"]}},
+            kind="crop_risk",
+            ml={"model": "crop_risk_model", "used": probs is not None, "prediction": None,
+                "confidence_pct": None, "note_en": "Probabilities for 9 crops the model was trained on; "
+                                                   "other crops use a zone-suitability rule."},
         )
-
-        acc_str = f"{self.ml_meta.get('test_accuracy_pct', 92.97)}%" if self.ml_meta else "92.97%"
-        cv_str = f"{self.ml_meta.get('mean_cv_accuracy_pct', 92.88)}%" if self.ml_meta else "92.88%"
-
-        return {
-            "agent_id": self.agent_id,
-            "agent_name": self.name_en,
-            "agent_name_bn": self.name_bn,
-            "satellite_instrument": f"NASA Landsat-8/9 (30m NDVI) + MODIS MOD13Q1 + FAO Crop Specs",
-            "ml_model_metadata": {
-                "model_name": "Model 4: Crop Agronomy & Climate Risk Core",
-                "artifact": "crop_risk_model.joblib",
-                "status": "ML_OPTIMIZED",
-                "test_accuracy": acc_str,
-                "cv_5fold_accuracy": cv_str,
-                "dataset_scale": "96,976 Empirical Records across Rangpur Division (1980-2026)",
-                "top_features": ["smap_root_moisture (43.6%)", "crop_id (23.0%)", "monoculture_years (19.4%)", "rainfall_mm (6.0%)"]
-            },
-            "crop_characteristics_evaluated": ml_predictions,
-            "metrics": {
-                "canopy_ndvi_score": ndvi,
-                "vegetation_vigor_status": "Healthy" if ndvi > 0.45 else "Stressed/Sparse",
-                "monoculture_years": monoculture_years,
-                "past_crop": past_crop,
-                "biological_nitrogen_need_kg_ha": 45
-            },
-            "status": "ML_OPTIMIZED",
-            "observations_bn": obs_bn,
-            "agronomic_guidelines_bn": [
-                "ট্রেইন করা ML মডেলের ফলাফল অনুযায়ী বোরো ধানের জন্য ১৩০০ মিমি পানির টান মেটানো অসম্ভব ঝুঁকিপূর্ণ।",
-                "লেগিউম জাতীয় ফসল (মুগ/মসুর) মাটিতে প্রাকৃতিকভাবে ৩৫-৫০ কেজি নাইট্রোজেন যুক্ত করে ইউরিয়া খরচ কমাবে।",
-                "গভীর মূলীয় ফসল মাটির ১৫ সেমি নিচের শক্ত লাঙল-তল (Hardpan) ভেঙে পানি চলাচল স্বাভাবিক করবে।"
-            ]
-        }

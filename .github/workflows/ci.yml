@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Refuse committed secrets
+        run: |
+          if git ls-files | grep -E '(^|/)\.env$'; then echo "::error::.env must never be committed"; exit 1; fi
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+      - name: Check JavaScript syntax
+        run: for f in frontend/js/*.js frontend/js/pages/*.js; do node --experimental-default-type=module --check "$f"; done

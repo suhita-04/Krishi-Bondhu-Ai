@@ -1,166 +1,93 @@
-"""
-Agent 3: Soil Hydrology & Health Agent (মাটির স্বাস্থ্য ও আর্দ্রতা বিশ্লেষক)
-Agent Overview Specification:
-- কাজ: এটি এই প্রজেক্টের সবচেয়ে গুরুত্বপূর্ণ এজেন্ট। চ্যালেঞ্জের লক্ষ্য অনুযায়ী এটি মাটির রুট-জোন (শিকড়ের গভীরতায়) 
-  আর্দ্রতা এবং মাটির অবক্ষয় ট্র্যাক করবে।
-- নাসার ডেটা: NASA SMAP (Soil Moisture Active Passive) স্যাটেলাইট ডেটা।
-- লোকাল ডেটা: বরেন্দ্র অঞ্চলের মতো জায়গায় স্থানীয় ভূগর্ভস্থ পানির ডেটা (যেখানে সেচ খরচ ১২.৩% থেকে বেড়ে ৩৭.৫% হয়ে গেছে)।
-- কেন ও কীভাবে: SMAP স্যাটেলাইট সরাসরি মাটির ভেতরের আর্দ্রতা ট্র্যাক করে। এটি ব্যবহার করে আমরা নিশ্চিত হব 
-  আগামী ফসলের জন্য মাটিতে পর্যাপ্ত প্রাকৃতিক পানি আছে কি না।
-- এমএল মডেল: model3_soil_hydrology.joblib (৩০২,৩০৪ রেকর্ড, ১০০% টেস্ট একুরেসি, ৫-ফোল্ড CV)
-"""
+"""Agent 3 – Soil moisture & groundwater (NASA POWER GWETROOT / GWETTOP, SMAP-class hydrology)."""
 
-from typing import Dict, Any, Optional
-from pathlib import Path
-import pandas as pd
-import numpy as np
-import joblib
+from __future__ import annotations
 
-from .base_agent import BaseAgent
+from typing import Any, Dict
 
-MODEL_PATH = Path("backend/models/model3_soil_hydrology.joblib")
+from .base_agent import BaseAgent, MONTH_BN, MONTH_EN
+
+# Model classes (model3_soil_hydrology.joblib): Critical_Deficit, Moderate_Stress, Optimal, Waterlogged_Saturation
+_SEVERITY = {"Optimal": 0, "Moderate_Stress": 1, "Critical_Deficit": 2, "Waterlogged_Saturation": 2}
+_FEATURES = ["Root_Zone_Moisture_Index", "Surface_Soil_Moisture_Index", "Groundwater_Depth_m",
+             "Irrigation_Cost_Share_Pct", "Elevation_m"]
+
 
 class SoilAgent(BaseAgent):
-    def __init__(self):
-        super().__init__(
-            agent_id="soil_agent",
-            name_en="Soil Hydrology & Health Agent",
-            name_bn="মাটির স্বাস্থ্য ও আর্দ্রতা বিশ্লেষক",
-            data_sources=[
-                "NASA SMAP L4 (SPL4SMGP 9km Subsoil Root-Zone Soil Moisture 0-100cm)",
-                "বরেন্দ্র বহুমুখী উন্নয়ন কর্তৃপক্ষ (BMDA) ভূগর্ভস্থ পানির পিজোমিটার নেটওয়ার্ক",
-                "বাংলাদেশ কৃষি উন্নয়ন কর্পোরেশন (BADC) নলকূপ স্তর জরিপ"
-            ]
-        )
-        self.ml_model = None
-        self._load_ml_model()
+    agent_id = "soil"
+    name_bn = "মাটির রস ও ভূগর্ভস্থ পানি"
+    name_en = "Soil Moisture & Groundwater"
+    icon = "💧"
+    model_file = "model3_soil_hydrology.joblib"
+    data_sources = ["NASA POWER GWETROOT / GWETTOP (GEOS land hydrology, SMAP-class)",
+                    "BMDA water-table trend (dataset assumption)"]
 
-    def _load_ml_model(self):
-        try:
-            if MODEL_PATH.exists():
-                self.ml_model = joblib.load(MODEL_PATH)
-        except Exception as e:
-            print(f"[WARN] SoilAgent failed to load ML model: {e}")
+    def evaluate(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        rows = ctx["features"]["soil_rows"]
+        land = ctx["location"]["land_type"]
+        preds = self.predict([{k: r[k] for k in _FEATURES} for r in rows])
 
-    def evaluate(self, env_data: Dict[str, Any], farmer_input: Dict[str, Any]) -> Dict[str, Any]:
-        sat = env_data.get("satellite_sources", {})
-        smap = sat.get("smap_hydrology", {})
-        reg_meta = env_data.get("region_metadata", {})
-        zone_type = reg_meta.get("zone_type", "SANDY_DROUGHT")
+        def rule(r):
+            rz = r["Root_Zone_Moisture_Index"]
+            if rz < 0.32:
+                return "Critical_Deficit"
+            if rz > 0.85 and land == "Medium_Low_Land":
+                return "Waterlogged_Saturation"
+            if rz < 0.48:
+                return "Moderate_Stress"
+            return "Optimal"
 
-        # Root zone moisture in m3/m3 (0.10 to 0.45)
-        root_moisture = float(smap.get("root_zone_moisture_m3_m3", 0.22))
-        surface_wetness = float(smap.get("surface_wetness_fraction", 0.35))
-        root_moisture_index = round(root_moisture / 0.55, 3)
-        surface_moisture_index = round(surface_wetness, 3)
+        scored = []
+        for i, r in enumerate(rows):
+            label = preds[i]["label"] if preds else rule(r)
+            scored.append((_SEVERITY.get(label, 1), label, r, preds[i] if preds else None))
+        sev, label, worst, pred = max(scored, key=lambda x: (x[0], -x[2]["Root_Zone_Moisture_Index"]))
+        month = worst["month"]
+        root_pct = round(worst["Root_Zone_Moisture_Index"] * 100)
+        gw = worst["Groundwater_Depth_m"]
+        waterlogged = label == "Waterlogged_Saturation"
 
-        # Ground truth groundwater level and irrigation cost share
-        # Matches the BMDA finding: irrigation cost jumped from 12.3% (1980) to 37.5% (2026)
-        if "BARIND" in zone_type:
-            gw_depth_m = 26.5
-            irrigation_cost_share = 37.5
-            elevation_m = 32.0
-            stress_level = "CRITICAL"
-        elif "SANDY" in zone_type or "CHAR" in zone_type:
-            gw_depth_m = 14.8
-            irrigation_cost_share = 24.5
-            elevation_m = 28.0
-            stress_level = "MODERATE" if root_moisture < 0.25 else "STABLE"
-        else:
-            gw_depth_m = 18.2
-            irrigation_cost_share = 28.0
-            elevation_m = 26.0
-            stress_level = "MODERATE" if root_moisture < 0.22 else "STABLE"
-
-        # ML Model Execution
-        ml_status = "RULE_BASED"
-        ml_prediction = "Critical_Groundwater_Stress" if irrigation_cost_share > 30.0 else "Normal_Moist_Hydrology"
-        ml_confidence_pct = 97.0
-
-        if self.ml_model is not None:
-            try:
-                features_df = pd.DataFrame([{
-                    "Root_Zone_Moisture_Index": root_moisture_index,
-                    "Surface_Soil_Moisture_Index": surface_moisture_index,
-                    "Groundwater_Depth_m": gw_depth_m,
-                    "Irrigation_Cost_Share_Pct": irrigation_cost_share,
-                    "Elevation_m": elevation_m
-                }])
-                pred = self.ml_model.predict(features_df)[0]
-                probs = self.ml_model.predict_proba(features_df)[0]
-                ml_prediction = str(pred)
-                ml_confidence_pct = round(float(np.max(probs)) * 100, 1)
-                ml_status = "ML_OPTIMIZED"
-            except Exception as e:
-                print(f"[WARN] SoilAgent prediction error: {e}")
-
-        # Bengali and English warnings and directives
-        if ml_prediction == "Critical_Groundwater_Stress" or root_moisture < 0.20 or irrigation_cost_share >= 32.0:
-            health_status = "CRITICAL_WATER_DEPLETION"
-            warning_bn = (
-                f"শিকড়ের গভীরতায় (Root-Zone 0-100cm) চরম পানির ঘাটতি! বরেন্দ্র ও তিস্তা অববাহিকায় সেচ ব্যয় "
-                f"মোট উৎপাদন খরচের {irrigation_cost_share}%-এ পৌঁছেছে (ঐতিহাসিক ১২.৩% থেকে বৃদ্ধি পেয়ে ৩৭.৫%)। "
-                f"গভীর নলকূপে অতিরিক্ত পানি উত্তোলন অব্যাহত রাখলে অ্যাকুইফার ফেইল করার উপক্রম হবে।"
-            )
-            warning_en = (
-                f"Critical subsoil moisture deficit in root zone (0-100cm). Irrigation costs in Tista & Barind "
-                f"have reached {irrigation_cost_share}% of total crop operational budget. "
-                f"Continued excessive tube-well pumping risks severe aquifer draw-down."
-            )
-            rec_bn = (
-                "বোরো ধানের মতো অতিরিক্ত পানিটানা ফসল বাদ দিয়ে ১০০% কম পানির লেগিউম (মুগ/মসুর) বা সরিষা আবাদ করুন। "
-                "এতে শিকড়ের গভীরের পানি সংরক্ষিত থাকবে এবং প্রাকৃতিক ভূগর্ভস্থ পানি রিচার্জের সুযোগ পাবে।"
-            )
-            rec_en = (
-                "Replace water-thirsty Boro rice with drought-resilient legumes (mungbean/lentil) or mustard. "
-                "Preserves root-zone moisture and promotes natural groundwater recharge."
-            )
-        elif root_moisture > 0.40:
-            health_status = "WATERLOGGED"
-            warning_bn = "মাটির রুট-জোনে অতিরিক্ত পানি জমে আছে এবং শিকড়ে অক্সিজেন চলাচল ব্যাহত হচ্ছে।"
-            warning_en = "Excessive moisture in root zone causing aeration stress to crop roots."
-            rec_bn = "জমি দ্রুত নিষ্কাশনের ব্যবস্থা করুন এবং জলাবদ্ধতা-সহনশীল ফসল নির্বাচন করুন।"
-            rec_en = "Ensure rapid field surface drainage and choose submergence-tolerant crop cultivars."
-        else:
-            health_status = "STABLE"
-            warning_bn = "মাটির রুট-জোনে আর্দ্রতা গ্রহণযোগ্য মাত্রায় রয়েছে।"
-            warning_en = "Soil root-zone moisture levels are within optimal agronomic thresholds."
-            rec_bn = "মাটির ভেতরের আর্দ্রতা ধরে রাখতে ডাল জাতীয় সবুজ সার ও ফসল চক্র বজায় রাখুন।"
-            rec_en = "Maintain green manure legumes and balanced crop rotation to sustain soil moisture retention."
-
-        return {
-            "agent_id": self.agent_id,
-            "agent_name": self.name_en,
-            "agent_name_bn": self.name_bn,
-            "satellite_instrument": "NASA SMAP L4 Microwave Radiometer (9km Grid, 0-100cm Root-Zone)",
-            "ml_model_metadata": {
-                "model_name": "Model 3: Soil Hydrology & Health (Agent 3)",
-                "artifact": "model3_soil_hydrology.joblib",
-                "status": ml_status,
-                "predicted_hydrology_class": ml_prediction,
-                "confidence_score_pct": ml_confidence_pct,
-                "total_records_trained": 302304,
-                "verified_test_accuracy": "100.0%"
-            },
-            "metrics": {
-                "root_zone_moisture_m3_m3": root_moisture,
-                "surface_soil_wetness_fraction": surface_wetness,
-                "groundwater_depth_meters": gw_depth_m,
-                "irrigation_cost_share_percent": irrigation_cost_share,
-                "historical_cost_comparison": "Surged from 12.3% (1980 baseline) to 37.5% (current era)"
-            },
-            "status": health_status,
-            "observations_bn": (
-                f"নাসার SMAP L-ব্যান্ড রেডিওমিটার অনুযায়ী মাটির গভীরে (শিকড় স্তর) প্রকৃত আর্দ্রতা {root_moisture} m³/m³। "
-                f"ভূগর্ভস্থ পানির গভীরতা {gw_depth_m} মিটার এবং কৃষকের উৎপাদন ব্যয়ের {irrigation_cost_share}% যাচ্ছে শুধুই সেচ খরচে।"
-            ),
-            "warning_bn": warning_bn,
-            "warning_en": warning_en,
-            "recommendation_bn": rec_bn,
-            "recommendation_en": rec_en,
-            "observations_en": (
-                f"NASA SMAP L4 root-zone moisture index is {root_moisture_index} (wetness: {surface_wetness:.2f}). "
-                f"ML model diagnostic: '{ml_prediction}' (confidence: {ml_confidence_pct}%)."
-            ),
-            "water_conservation_priority": health_status == "CRITICAL_WATER_DEPLETION"
+        metrics = {
+            "critical_month": month,
+            "root_zone_wetness_pct": root_pct,
+            "surface_wetness_pct": round(worst["Surface_Soil_Moisture_Index"] * 100),
+            "groundwater_depth_m": gw,
+            "irrigation_cost_share_pct": worst["Irrigation_Cost_Share_Pct"],
+            "rabi_mean_root_wetness_pct": round(sum(r["Root_Zone_Moisture_Index"] for r in rows) / len(rows) * 100),
+            "class": label,
         }
+        if waterlogged:
+            title_bn, title_en = "মাটিতে অতিরিক্ত পানি", "Waterlogged soil"
+            msg_bn = f"{MONTH_BN[month]} মাসেও মাটির ভেতরে প্রায় {root_pct}% রস থাকে – শিকড় বাতাস পায় না।"
+            msg_en = f"Root zone stays about {root_pct}% wet even in {MONTH_EN[month]} – roots lack air."
+            adv_bn = "উঁচু বেড বা আইল করে চাষ করুন; ডাল ও সরিষা নিচু জমিতে এড়িয়ে চলুন।"
+            adv_en = "Use raised beds; avoid pulses and mustard on low patches."
+        elif sev == 2:
+            title_bn, title_en = "মাটির রস খুব কম", "Very low soil moisture"
+            msg_bn = (f"{MONTH_BN[month]} মাসে শিকড়ের স্তরে রস মাত্র {root_pct}%। "
+                      f"শুকনো মৌসুমে পানির স্তর প্রায় {gw:.0f} মিটার নিচে নেমে যায়।")
+            msg_en = (f"Root-zone wetness falls to {root_pct}% in {MONTH_EN[month]}; "
+                      f"the dry-season water table drops to about {gw:.0f} m.")
+            adv_bn = "বোরো ধানের মতো বেশি পানির ফসল বাদ দিন। ডাল বা সরিষা চাষ করলে ভূগর্ভের পানি বাঁচবে।"
+            adv_en = "Avoid water-hungry Boro rice. Pulses or mustard protect groundwater."
+        elif sev == 1:
+            title_bn, title_en = "মাটির রস মাঝারি", "Moderate soil moisture"
+            msg_bn = (f"রবি মৌসুমের শেষে ({MONTH_BN[month]}) রস প্রায় {root_pct}% এ নামে। "
+                      f"পানির স্তর প্রায় {gw:.0f} মিটার।")
+            msg_en = (f"By late Rabi ({MONTH_EN[month]}) root-zone wetness drops to ~{root_pct}%. "
+                      f"Water table about {gw:.0f} m.")
+            adv_bn = "১–২টি হালকা সেচেই চলে এমন ফসল ভালো। জৈব সার দিয়ে মাটির পানি ধরে রাখার ক্ষমতা বাড়ান।"
+            adv_en = "Crops needing 1–2 light irrigations fit best. Add organic matter to hold water."
+        else:
+            title_bn, title_en = "মাটির রস ভালো", "Good soil moisture"
+            msg_bn = f"রবি মৌসুমেও শিকড়ের স্তরে যথেষ্ট রস (প্রায় {root_pct}%) থাকে।"
+            msg_en = f"The root zone keeps enough moisture (~{root_pct}%) through Rabi."
+            adv_bn = "ফসল চক্রে ডাল রাখলে মাটির স্বাস্থ্য আরও ভালো থাকবে।"
+            adv_en = "Keeping a pulse in the rotation will keep the soil healthy."
+
+        return self.report(
+            severity=sev, season="rabi", title_bn=title_bn, title_en=title_en,
+            message_bn=msg_bn, message_en=msg_en, advice_bn=adv_bn, advice_en=adv_en,
+            metrics=metrics, kind="waterlogging" if waterlogged else "moisture_deficit",
+            ml=self.ml_block("model3_soil_hydrology", pred, sev if pred else None,
+                             "Evaluated for Dec–Mar (critical Rabi months)."),
+        )
