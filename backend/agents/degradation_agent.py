@@ -1,147 +1,89 @@
-"""
-Agent 6: Land Degradation & Pest Agent (ভূমির অবক্ষয় ও ঝুঁকি বিশ্লেষক)
-Agent Overview Specification:
-- কাজ: স্যাটেলাইট ডেটা বিশ্লেষণ করে দেখবে একটি নির্দিষ্ট জমিতে বারবার একই ফসল (যেমন শুধু ধান) চাষ করার ফলে 
-  মাটির উৎপাদন ক্ষমতা কমে যাচ্ছে কিনা। একইসাথে আবহাওয়ার চরম পরিবর্তনে পোকা-মাকড়ের ঝুঁকি আছে কিনা তা নির্ধারণ করবে।
-- নাসার ডেটা: NASA MODIS (EVI/NDVI) এবং UNCCD গ্লোবাল ল্যান্ড আউটলুক ডেটা 
-  (যেখানে বলা আছে ল্যান্ড ডিগ্রেডেশনের কারণে বছরে ৪০০ বিলিয়ন ডলার ক্ষতি হয়)।
-- কেন ও কীভাবে: স্যাটেলাইট ইমেজের মাধ্যমে জমির স্বাস্থ্য ট্র্যাক করে মাটির উৎপাদন ক্ষমতা 
-  কমে যাওয়ার আগেই রোটেশন বা ফসল পরিবর্তনের সংকেত দিতে এটি ব্যবহৃত হবে।
-- এমএল মডেল: model6_atmospheric_wind.joblib (২৯৫,৩৩৬ রেকর্ড, ১০০% টেস্ট একুরেসি, ৫-ফোল্ড CV)
-"""
+"""Agent 6 – Soil fatigue (monoculture) & storm/lodging risk (NASA POWER WS2M / PS / QV2M)."""
 
-from typing import Dict, Any, Optional
-from pathlib import Path
-import pandas as pd
-import numpy as np
-import joblib
+from __future__ import annotations
 
-from .base_agent import BaseAgent
+from typing import Any, Dict
 
-MODEL_PATH = Path("backend/models/model6_atmospheric_wind.joblib")
+from ..data.crop_profiles import PROFILES
+from .base_agent import BaseAgent, MONTH_BN, MONTH_EN
+
+_WIND_SEVERITY = {"Low_Wind_Safe": 0, "Moderate_Wind_Shear": 1, "High_Wind_Squall_Lodging_Risk": 2}
+_FEATURES = ["Surface_Pressure_kPa", "Specific_Humidity_at_2_Meters_g_per_kg", "Wind_Speed_at_2_Meters_m_per_s"]
+
 
 class DegradationAgent(BaseAgent):
-    def __init__(self):
-        super().__init__(
-            agent_id="degradation_agent",
-            name_en="Land Degradation & Pest Agent",
-            name_bn="ভূমির অবক্ষয় ও ঝুঁকি বিশ্লেষক",
-            data_sources=[
-                "NASA MODIS MOD13A2 Enhanced Vegetation Index (EVI Multi-Year Slope)",
-                "UNCCD Global Land Outlook (মরুকরণ ও ৪০০ বিলিয়ন ডলার মৃত্তিকা ক্ষয় ফ্রেমওয়ার্ক)",
-                "NASA MERRA-2 & POWER Atmospheric Dynamics (চরম আবহাওয়া ও ঝড়ে হেলে পড়া মডেল)"
-            ]
-        )
-        self.ml_model = None
-        self._load_ml_model()
+    agent_id = "soil_fatigue"
+    name_bn = "মাটির ক্লান্তি ও ঝড়"
+    name_en = "Soil Fatigue & Storms"
+    icon = "🪱"
+    model_file = "model6_atmospheric_wind.joblib"
+    data_sources = ["Farmer's cropping history", "NASA POWER WS2M / PS / QV2M (MERRA-2)"]
 
-    def _load_ml_model(self):
-        try:
-            if MODEL_PATH.exists():
-                self.ml_model = joblib.load(MODEL_PATH)
-        except Exception as e:
-            print(f"[WARN] DegradationAgent failed to load ML model: {e}")
+    def evaluate(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        farmer = ctx["farmer"]
+        years = int(farmer["monoculture_years"])
+        past = PROFILES.get(farmer["past_crop"], PROFILES["boro_rice"])
 
-    def evaluate(self, env_data: Dict[str, Any], farmer_input: Dict[str, Any]) -> Dict[str, Any]:
-        sat = env_data.get("satellite_sources", {})
-        veg = sat.get("landsat_modis_vegetation", {})
-        evi_slope = float(veg.get("evi_degradation_trend", -0.018))
-        monoculture_years = int(farmer_input.get("monoculture_years", 3))
+        # ---- storm / lodging (Mar–May) ----
+        rows = ctx["features"]["wind_rows"]
+        preds = self.predict([{k: r[k] for k in _FEATURES} for r in rows])
 
-        # Atmospheric pressure, humidity, wind speed calibrated from MERRA-2 Rangpur Grid
-        surface_pressure_kpa = 100.2
-        specific_humidity = 14.5
-        wind_speed_m_s = 2.1
+        def wind_rule(r):
+            w, p = r["Wind_Speed_at_2_Meters_m_per_s"], r["Surface_Pressure_kPa"]
+            return 2 if (w >= 2.6 or p < 99.8) else (1 if w >= 1.8 else 0)
 
-        ml_status = "RULE_BASED"
-        ml_prediction = "Moderate_Wind_Shear"
-        ml_confidence_pct = 95.0
+        wind_scored = []
+        for i, r in enumerate(rows):
+            sev = _WIND_SEVERITY.get(preds[i]["label"], wind_rule(r)) if preds else wind_rule(r)
+            wind_scored.append((sev, r, preds[i] if preds else None))
+        wind_sev, wind_row, wind_pred = max(wind_scored, key=lambda x: (x[0], x[1]["Wind_Speed_at_2_Meters_m_per_s"]))
 
-        if self.ml_model is not None:
-            try:
-                features_df = pd.DataFrame([{
-                    "Surface_Pressure_kPa": surface_pressure_kpa,
-                    "Specific_Humidity_at_2_Meters_g_per_kg": specific_humidity,
-                    "Wind_Speed_at_2_Meters_m_per_s": wind_speed_m_s
-                }])
-                pred = self.ml_model.predict(features_df)[0]
-                probs = self.ml_model.predict_proba(features_df)[0]
-                ml_prediction = str(pred)
-                ml_confidence_pct = round(float(np.max(probs)) * 100, 1)
-                ml_status = "ML_OPTIMIZED"
-            except Exception as e:
-                print(f"[WARN] DegradationAgent prediction error: {e}")
+        # ---- soil fatigue from monoculture ----
+        fatigue_sev = 2 if years >= 4 else (1 if years >= 2 else 0)
+        if past["family"] == "rice" and years >= 3:
+            fatigue_sev = 2  # rice–rice systems build a hardpan and deplete organic matter fastest
+        pest_index = min(95, 10 + years * 15 + (10 if past["family"] in ("rice", "solanaceae") else 0))
 
-        # UNCCD alert thresholding & Pest Risk Index
-        pest_index = min(95, monoculture_years * 26 + (8 if ml_prediction == "High_Wind_Squall_Lodging_Risk" else 0))
-
-        if monoculture_years >= 3 or evi_slope < -0.020:
-            alert_level = "CRITICAL_SOIL_FATIGUE"
-            warning_bn = (
-                f"টানা {monoculture_years} বছর একই ফসল চাষ করায় এবং স্যাটেলাইট EVI স্লোপ ঋণাত্মক ({evi_slope}) হওয়ায় "
-                f"মাটিতে চরম 'Crop Fatigue' দেখা দিয়েছে! মাটির ১৫ সেমি গভীরে শক্ত লাঙল-তল (Hardpan) তৈরি হয়েছে। "
-                f"একই গোত্রের ফসলে মাজরা পোকা ও ব্লাস্ট রোগের ঝুঁকি সূচক {pest_index}/১০০।"
-            )
-            warning_en = (
-                f"Continuous monoculture for {monoculture_years} years and negative satellite EVI slope ({evi_slope}) "
-                f"indicate critical soil fatigue and 15cm compacted plow hardpan. "
-                f"Stem borer and blast pathogen vulnerability index is elevated to {pest_index}/100."
-            )
-            rec_bn = (
-                "অবিলম্বে 'Crop Family' পরিবর্তন করুন (ধানের পর ধান নয়; গভীর মূলীয় সরিষা বা মুগ ডাল আবাদ করুন)। "
-                "এটি ক্ষতিকর পোকামাকড়ের জীবনচক্র ভেঙে দেবে এবং ইউএনসিসিডি গাইডলাইন অনুযায়ী জৈব পদার্থ ফিরিয়ে আনবে।"
-            )
-            rec_en = (
-                "Immediately rotate crop botanical families (break continuous paddy with taproot mustard or mungbean). "
-                "This disrupts insect pest breeding cycles and restores subsoil organic structure according to UNCCD guidelines."
-            )
-        elif monoculture_years >= 2:
-            alert_level = "MODERATE_RISK"
-            warning_bn = f"মাটির পুষ্টি উপাদানের ভারসাম্য কমতে শুরু করেছে (টানা {monoculture_years} বছর একই ফসল)।"
-            warning_en = f"Soil nutrient equilibrium is depleting after {monoculture_years} consecutive cycles of the same crop."
-            rec_bn = "পরবর্তী মৌসুমে ভিন্ন জাতের কভার ক্রপ বা লেগিউম ফসল রোপণ করার পরামর্শ দেওয়া হচ্ছে।"
-            rec_en = "Recommended to introduce leguminous cover crops or pulse shifts in the subsequent rotation cycle."
-        else:
-            alert_level = "HEALTHY"
-            warning_bn = "মাটির অবক্ষয় ঝুঁকি সহনশীল মাত্রায় রয়েছে।"
-            warning_en = "Soil degradation and pest pressure are within sustainable baseline thresholds."
-            rec_bn = "বিদ্যমান বৈচিত্র্যময় ফসল আবাদ ধারা অব্যাহত রাখুন।"
-            rec_en = "Maintain current balanced crop rotation practices."
-
-        return {
-            "agent_id": self.agent_id,
-            "agent_name": self.name_en,
-            "agent_name_bn": self.name_bn,
-            "satellite_instrument": "NASA MODIS MOD13A2 (EVI Time-series) + UNCCD Framework + MERRA-2 Wind",
-            "ml_model_metadata": {
-                "model_name": "Model 6: Atmospheric Dynamics & Wind Lodging Risk (Agent 6)",
-                "artifact": "model6_atmospheric_wind.joblib",
-                "status": ml_status,
-                "predicted_wind_class": ml_prediction,
-                "confidence_score_pct": ml_confidence_pct,
-                "total_records_trained": 295336,
-                "verified_test_accuracy": "100.0%"
-            },
-            "metrics": {
-                "evi_degradation_trend_slope": evi_slope,
-                "consecutive_monoculture_years": monoculture_years,
-                "pest_vulnerability_index": pest_index,
-                "subsoil_hardpan_depth_cm": 15,
-                "atmospheric_wind_speed_ms": wind_speed_m_s,
-                "unccd_damage_baseline": "UNCCD Global Alert: Land degradation causes $400 Billion annual loss"
-            },
-            "status": alert_level,
-            "observations_bn": (
-                f"বিগত ৫ বছরের NASA MODIS EVI ট্রেন্ড ({evi_slope}) ও জমিতে টানা {monoculture_years} বছর একই ফসল চাষ করায় "
-                f"ক্ষতিকর পোকামাকড়ের আক্রমণ সূচক {pest_index}/১০০। বায়ুমণ্ডলীয় ঝড়ে হেলে পড়ার ঝুঁকি: '{ml_prediction}'।"
-            ),
-            "warning_bn": warning_bn,
-            "warning_en": warning_en,
-            "recommendation_bn": rec_bn,
-            "recommendation_en": rec_en,
-            "observations_en": (
-                f"5-year NASA MODIS EVI slope ({evi_slope}) and {monoculture_years} continuous years of single-crop cultivation "
-                f"yield pest vulnerability index of {pest_index}/100. Wind lodging class: '{ml_prediction}'."
-            ),
-            "break_crop_cycle_mandatory": alert_level == "CRITICAL_SOIL_FATIGUE"
+        severity = fatigue_sev
+        metrics = {
+            "past_crop": past["id"],
+            "monoculture_years": years,
+            "fatigue_level": ["low", "moderate", "high"][fatigue_sev],
+            "pest_disease_pressure_index": pest_index,
+            "storm_month": wind_row["month"],
+            "storm_wind_ms": wind_row["Wind_Speed_at_2_Meters_m_per_s"],
+            "storm_level": ["low", "moderate", "high"][wind_sev],
+            "storm_severity": wind_sev,
         }
+        crop_bn, crop_en = past["short_bn"], past["short_en"]
+        if fatigue_sev == 2:
+            title_bn, title_en = "মাটি ক্লান্ত – ফসল বদলানো জরুরি", "Soil is fatigued – rotate now"
+            msg_bn = (f"টানা {years} বছর {crop_bn} চাষে মাটির জৈব পদার্থ কমেছে, "
+                      f"রোগ-পোকার চাপ বেড়েছে (সূচক {pest_index}/১০০)।")
+            msg_en = (f"{years} straight years of {crop_en.lower()} have drained organic matter and raised "
+                      f"pest/disease pressure (index {pest_index}/100).")
+            adv_bn = "এ বছর অন্তত একটি মৌসুমে ডাল জাতীয় ফসল (মুগ/মসুর/মাসকলাই) দিন।"
+            adv_en = "Grow a pulse (mungbean/lentil/blackgram) in at least one season this year."
+        elif fatigue_sev == 1:
+            title_bn, title_en = "মাটির ক্লান্তি শুরু হয়েছে", "Early soil fatigue"
+            msg_bn = f"{years} বছর একই ফসল ({crop_bn}) চাষে মাটির পুষ্টির ভারসাম্য কমছে।"
+            msg_en = f"{years} years of the same crop ({crop_en.lower()}) is unbalancing soil nutrients."
+            adv_bn = "পরের মৌসুমে ভিন্ন পরিবারের ফসল দিন।"
+            adv_en = "Switch to a crop from a different family next season."
+        else:
+            title_bn, title_en = "মাটির অবস্থা ভালো", "Soil fatigue low"
+            msg_bn = "আপনি ফসল বদলিয়ে চাষ করছেন – এটা মাটির জন্য ভালো।"
+            msg_en = "You already rotate crops – good for the soil."
+            adv_bn = "এভাবেই ফসল চক্র চালিয়ে যান।"
+            adv_en = "Keep rotating."
+
+        if wind_sev == 2:
+            msg_bn += f" {MONTH_BN[wind_row['month']]} মাসে কালবৈশাখী ঝড়ে লম্বা ফসল হেলে পড়ার ঝুঁকি আছে।"
+            msg_en += f" Nor'wester storms in {MONTH_EN[wind_row['month']]} can flatten tall crops."
+        return self.report(
+            severity=severity, season="all", title_bn=title_bn, title_en=title_en,
+            message_bn=msg_bn, message_en=msg_en, advice_bn=adv_bn, advice_en=adv_en,
+            metrics=metrics, kind="fatigue",
+            ml=self.ml_block("model6_atmospheric_wind", wind_pred, wind_sev if wind_pred else None,
+                             "Model scores pre-monsoon storm/lodging risk (Mar–May)."),
+        )

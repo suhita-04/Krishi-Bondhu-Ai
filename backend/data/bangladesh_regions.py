@@ -11,6 +11,7 @@ Covers all 8 administrative divisions and 30 Agro-Ecological Zones:
 8. Chattogram Division (11 districts - Coastal, River Basins & Chittagong Hill Tracts)
 """
 
+import copy
 from typing import Dict, Any, List
 
 DISTRICTS: Dict[str, Dict[str, Any]] = {
@@ -83,7 +84,7 @@ DISTRICTS: Dict[str, Dict[str, Any]] = {
     },
     "dinajpur": {
         "id": "dinajpur", "name_en": "Dinajpur", "name_bn": "দিনাজপুর", "division": "Rangpur", "division_bn": "রংপুর",
-        "lat": 25.6217, "lon": 88.6355, "aez": "AEZ-1: Old Himalayan Piedmont Plain", "zone_type": "SANDY_DROUGHT",
+        "lat": 25.6217, "lon": 88.6355, "aez": "AEZ-1: Old Himalayan Piedmont Plain", "zone_type": "PIEDMONT_SANDY_DROUGHT",
         "soil_type": "Coarse sandy loam, very acidic (pH 4.8 - 5.5)",
         "groundwater_stress": "High", "historical_irrigation_cost_share": "27.0%",
         "primary_risk": "Soil acidity & seasonal agricultural drought", "default_past_crop": "boro_rice",
@@ -115,7 +116,7 @@ DISTRICTS: Dict[str, Dict[str, Any]] = {
     },
     "thakurgaon": {
         "id": "thakurgaon", "name_en": "Thakurgaon", "name_bn": "ঠাকুরগাঁও", "division": "Rangpur", "division_bn": "রংপুর",
-        "lat": 26.0337, "lon": 88.4617, "aez": "AEZ-1: Old Himalayan Piedmont Plain", "zone_type": "SANDY_DROUGHT",
+        "lat": 26.0337, "lon": 88.4617, "aez": "AEZ-1: Old Himalayan Piedmont Plain", "zone_type": "PIEDMONT_SANDY_DROUGHT",
         "soil_type": "Acidic sandy loam, rich in stone/pebble substrata",
         "groundwater_stress": "High", "historical_irrigation_cost_share": "26.5%",
         "primary_risk": "Subsurface stony layer prevents deep root penetration", "default_past_crop": "wheat",
@@ -123,7 +124,7 @@ DISTRICTS: Dict[str, Dict[str, Any]] = {
     },
     "panchagarh": {
         "id": "panchagarh", "name_en": "Panchagarh", "name_bn": "পঞ্চগড়", "division": "Rangpur", "division_bn": "রংপুর",
-        "lat": 26.3411, "lon": 88.5542, "aez": "AEZ-1: Old Himalayan Piedmont Plain", "zone_type": "SANDY_DROUGHT",
+        "lat": 26.3411, "lon": 88.5542, "aez": "AEZ-1: Old Himalayan Piedmont Plain", "zone_type": "PIEDMONT_SANDY_DROUGHT",
         "soil_type": "Light sandy loam, ideal for tea and pulses",
         "groundwater_stress": "Moderate", "historical_irrigation_cost_share": "23.0%",
         "primary_risk": "Extreme winter cold spells (fog-burn on crops)", "default_past_crop": "mustard",
@@ -491,7 +492,11 @@ def get_all_districts() -> List[Dict[str, Any]]:
     return list(DISTRICTS.values())
 
 def get_district_profile(district_id: str) -> Dict[str, Any]:
-    return DISTRICTS.get(district_id.lower(), DISTRICTS["rajshahi"])
+    """Return an independent copy so callers can never mutate the shared table."""
+    key = (district_id or "").strip().lower()
+    if key not in DISTRICTS:
+        raise KeyError(district_id)
+    return copy.deepcopy(DISTRICTS[key])
 
 def get_districts_by_division(division_name: str) -> List[Dict[str, Any]]:
-    return [d for d in DISTRICTS.values() if d["division"].lower() == division_name.lower()]
+    return [copy.deepcopy(d) for d in DISTRICTS.values() if d["division"].lower() == division_name.lower()]
